@@ -39,10 +39,6 @@ local M = {}
 ---@field height? integer height in cells
 ---@field zindex? integer stacking order (higher = on top)
 
---- Maps user-facing ID to internal tracking info.
----@type table<integer, { img_id: integer, opts: vim.ui.img.Opts }?>
-local state = {}
-
 ---Display an image or update an existing one.
 ---
 ---When {data_or_id} is a string, displays the image bytes at the position
@@ -59,25 +55,7 @@ function M.set(data_or_id, opts)
   vim.validate('data_or_id', data_or_id, { 'string', 'number' })
   vim.validate('opts', opts, 'table')
 
-  local kitty = require('vim.ui.img._kitty')
-
-  -- If given a string, this should be the bytes of a new image to display
-  if type(data_or_id) == 'string' then
-    local img_id, placement_id = kitty.set(data_or_id, opts)
-    state[placement_id] = { img_id = img_id, opts = vim.deepcopy(opts) }
-    return placement_id
-  end
-
-  -- Otherwise, we update an existing image that is actively displayed
-  local id = data_or_id
-  local entry = state[id]
-  assert(entry, 'invalid image id: ' .. tostring(id))
-
-  -- We always want to have a full set of options when passing to kitty
-  local merged = vim.tbl_extend('force', entry.opts, opts)
-  kitty.update(entry.img_id, id, merged)
-  entry.opts = merged
-  return id
+  return vim.api.nvim__img_set(data_or_id, opts)
 end
 
 ---Get the opts for an image.
@@ -87,13 +65,7 @@ end
 function M.get(id)
   vim.validate('id', id, 'number')
 
-  -- Grab a copy of the most recent opts used for the image
-  local entry = state[id]
-  if not entry then
-    return nil
-  end
-
-  return vim.deepcopy(entry.opts)
+  return vim.api.nvim__img_get(id)
 end
 
 ---Delete an image, or all images if `math.huge` is given as the id.
@@ -103,31 +75,11 @@ end
 function M.del(id)
   vim.validate('id', id, 'number')
 
-  -- Check if we have images to delete, and clear them out of our memory
-  -- being tracked here and also send a request to delete them all from
-  -- the terminal
   if id == math.huge then
-    local has_ids = next(state) ~= nil
-    state = {}
-
-    if has_ids then
-      local kitty = require('vim.ui.img._kitty')
-      kitty.delete(math.huge --[[@as integer]])
-    end
-
-    return has_ids
+    return vim.api.nvim__img_del(-1)
   end
 
-  -- Skip performing the deletion if we don't have an active image with the id
-  local entry = state[id]
-  if not entry then
-    return false
-  end
-
-  local kitty = require('vim.ui.img._kitty')
-  kitty.delete(entry.img_id)
-  state[id] = nil
-  return true
+  return vim.api.nvim__img_del(id)
 end
 
 ---@private

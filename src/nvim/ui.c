@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -6,7 +7,9 @@
 #include <string.h>
 #include <uv.h>
 
+#include "klib/kvec.h"
 #include "nvim/api/extmark.h"
+#include "nvim/api/keysets_defs.h"
 #include "nvim/api/private/helpers.h"
 #include "nvim/api/private/validate.h"
 #include "nvim/api/ui.h"
@@ -34,6 +37,7 @@
 #include "nvim/option_defs.h"
 #include "nvim/option_vars.h"
 #include "nvim/os/fs.h"
+#include "nvim/os/os.h"
 #include "nvim/os/os_defs.h"
 #include "nvim/os/time.h"
 #include "nvim/state_defs.h"
@@ -49,6 +53,12 @@ typedef struct {
   uint8_t errors;
   bool ext_widgets[kUIGlobalCount];
 } UIEventCallback;
+
+typedef struct {
+  Integer id;
+  String data;
+  Dict(img_opts) opts;
+} UIImg;
 
 #include "ui.c.generated.h"
 
@@ -72,6 +82,7 @@ static bool has_mouse = false;
 static int pending_has_mouse = -1;
 static bool pending_default_colors = false;
 static char *ui_cwd = NULL;  ///< CWD last sent to UIs ("chdir" event).
+static kvec_t(UIImg) ui_images = KV_INITIAL_VALUE;
 
 #ifdef NVIM_LOG_DEBUG
 static size_t uilog_seen = 0;
@@ -137,6 +148,10 @@ void ui_free_all_mem(void)
   })
   map_destroy(uint32_t, &ui_event_cbs);
 
+  for (size_t i = 0; i < kv_size(ui_images); i++) {
+    api_free_string(kv_A(ui_images, i).data);
+  }
+  kv_destroy(ui_images);
   multiqueue_free(resize_events);
   xfree(ui_cwd);
 }
@@ -397,7 +412,9 @@ void ui_attach_impl(RemoteUI *ui, uint64_t chanid)
   XFREE_CLEAR(ui_cwd);  // The new UI needs the CWD.
 
   for (UIExtension i = kUIGlobalCount; (int)i < kUIExtCount; i++) {
-    ui_set_ext_option(ui, i, ui->ui_ext[i]);
+    if (i != kUIImages) {
+      ui_set_ext_option(ui, i, ui->ui_ext[i]);
+    }
   }
 
   bool sent = false;
@@ -415,6 +432,7 @@ void ui_attach_impl(RemoteUI *ui, uint64_t chanid)
     }
   }
   ui_refresh();
+  ui_set_ext_option(ui, kUIImages, ui->ui_ext[kUIImages]);
 
   do_autocmd_uienter(chanid, true);
 }
@@ -469,6 +487,8 @@ void ui_set_ext_option(RemoteUI *ui, UIExtension ext, bool active)
   }
   if (ext == kUITermColors) {
     ui_default_colors_set();
+  } else if (ext == kUIImages && active) {
+    ui_send_all_imgs(ui);
   }
 }
 
@@ -897,4 +917,146 @@ void ui_remove_cb(uint32_t ns_id, bool checkerr)
       msg_schedule_semsg("Excessive errors in vim.ui_attach() callback (ns=%s)", ns);
     }
   }
+}
+
+static Integer next_img_id(void)
+{
+  static int64_t pid_bits = -1;
+  static uint32_t cnt = 30;
+  if (pid_bits < 0) {
+    int64_t pid = os_get_pid();
+    pid_bits = (pid ^ (pid >> 5) ^ (pid >> 10)) & 0x3FF;
+  }
+  cnt++;
+  return (pid_bits << 14) | (Integer)(cnt & 0x3FFF);
+}
+
+static void ui_img_opts_to_dict(const Dict(img_opts) *opts, Dict *d)
+{
+  if (HAS_KEY(opts, img_opts, row)) {
+    PUT_C(*d, "row", INTEGER_OBJ(opts->row));
+  }
+  if (HAS_KEY(opts, img_opts, col)) {
+    PUT_C(*d, "col", INTEGER_OBJ(opts->col));
+  }
+  if (HAS_KEY(opts, img_opts, width)) {
+    PUT_C(*d, "width", INTEGER_OBJ(opts->width));
+  }
+  if (HAS_KEY(opts, img_opts, height)) {
+    PUT_C(*d, "height", INTEGER_OBJ(opts->height));
+  }
+  if (HAS_KEY(opts, img_opts, zindex)) {
+    PUT_C(*d, "zindex", INTEGER_OBJ(opts->zindex));
+  }
+}
+
+void ui_send_all_imgs(RemoteUI *ui)
+{
+  if (!ui->ui_ext[kUIImages]) {
+    return;
+  }
+  for (size_t i = 0; i < kv_size(ui_images); i++) {
+    UIImg *img = &kv_A(ui_images, i);
+    MAXSIZE_TEMP_DICT(d, 5);
+    ui_img_opts_to_dict(&img->opts, &d);
+    remote_ui_img_set(ui, img->id, img->data, d);
+  }
+}
+
+Integer ui_img_set(Object data_or_id, Dict(img_opts) *opts, Error *err)
+{
+  if (data_or_id.type == kObjectTypeString) {
+    Integer id = next_img_id();
+    UIImg img = {
+      .id = id,
+      .data = copy_string(data_or_id.data.string, NULL),
+      .opts = *opts,
+    };
+    kv_push(ui_images, img);
+    MAXSIZE_TEMP_DICT(d, 5);
+    ui_img_opts_to_dict(&img.opts, &d);
+    ui_call_img_set(id, img.data, d);
+    return id;
+  }
+
+  if (data_or_id.type == kObjectTypeInteger) {
+    Integer id = data_or_id.data.integer;
+    for (size_t i = 0; i < kv_size(ui_images); i++) {
+      UIImg *img = &kv_A(ui_images, i);
+      if (img->id == id) {
+        if (HAS_KEY(opts, img_opts, row)) {
+          PUT_KEY(img->opts, img_opts, row, opts->row);
+        }
+        if (HAS_KEY(opts, img_opts, col)) {
+          PUT_KEY(img->opts, img_opts, col, opts->col);
+        }
+        if (HAS_KEY(opts, img_opts, width)) {
+          PUT_KEY(img->opts, img_opts, width, opts->width);
+        }
+        if (HAS_KEY(opts, img_opts, height)) {
+          PUT_KEY(img->opts, img_opts, height, opts->height);
+        }
+        if (HAS_KEY(opts, img_opts, zindex)) {
+          PUT_KEY(img->opts, img_opts, zindex, opts->zindex);
+        }
+        MAXSIZE_TEMP_DICT(d, 5);
+        ui_img_opts_to_dict(&img->opts, &d);
+        ui_call_img_set(id, NULL_STRING, d);
+        return id;
+      }
+    }
+    api_set_error(err, kErrorTypeValidation, "invalid image id: %" PRId64, id);
+    return 0;
+  }
+
+  api_set_error(err, kErrorTypeValidation, "expected string or integer for data_or_id");
+  return 0;
+}
+
+Object ui_img_get(Integer id, Arena *arena)
+{
+  for (size_t i = 0; i < kv_size(ui_images); i++) {
+    UIImg *img = &kv_A(ui_images, i);
+    if (img->id == id) {
+      Dict d = arena_dict(arena, 5);
+      ui_img_opts_to_dict(&img->opts, &d);
+      return DICT_OBJ(d);
+    }
+  }
+  return NIL;
+}
+
+bool ui_img_del(Integer id)
+{
+  if (id <= 0) {
+    bool had_imgs = kv_size(ui_images) > 0;
+    if (had_imgs) {
+      for (size_t i = 0; i < kv_size(ui_images); i++) {
+        api_free_string(kv_A(ui_images, i).data);
+      }
+      kv_size(ui_images) = 0;
+      ui_call_img_del(-1);
+      if (exiting) {
+        ui_call_flush();
+      }
+    }
+    return had_imgs;
+  }
+
+  for (size_t i = 0; i < kv_size(ui_images); i++) {
+    if (kv_A(ui_images, i).id == id) {
+      api_free_string(kv_A(ui_images, i).data);
+      size_t rem = kv_size(ui_images) - i - 1;
+      if (rem > 0) {
+        memmove(&kv_A(ui_images, i), &kv_A(ui_images, i + 1), rem * sizeof(UIImg));
+      }
+      kv_size(ui_images)--;
+      ui_call_img_del(id);
+      if (exiting) {
+        ui_call_flush();
+      }
+      return true;
+    }
+  }
+  return false;
 }

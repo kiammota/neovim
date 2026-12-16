@@ -485,6 +485,15 @@ typedef struct {
 } Dict(win_config);
 
 typedef struct {
+  OptionalKeys is_set__img_opts_;
+  Integer row;
+  Integer col;
+  Integer width;
+  Integer height;
+  Integer zindex;
+} Dict(img_opts);
+
+typedef struct {
   OptionalKeys is_set__win_resize_;
   String anchor;
 } Dict(win_resize);

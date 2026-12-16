@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "klib/kvec.h"
+#include "nvim/api/keysets_defs.h"
 #include "nvim/api/private/converter.h"
 #include "nvim/api/private/defs.h"
 #include "nvim/api/private/helpers.h"
@@ -1134,4 +1135,41 @@ void nvim_ui_send(uint64_t channel_id, String content, Error *err)
   FUNC_API_SINCE(14)
 {
   ui_call_ui_send(content);
+}
+
+void remote_ui_img_set(RemoteUI *ui, Integer id, String data, Dict opts)
+{
+  if (!ui->ui_ext[kUIImages]) {
+    return;
+  }
+  MAXSIZE_TEMP_ARRAY(args, 3);
+  ADD_C(args, INTEGER_OBJ(id));
+  ADD_C(args, STRING_OBJ(data));
+  ADD_C(args, DICT_OBJ(opts));
+  push_call(ui, "img_set", args);
+}
+
+void remote_ui_img_del(RemoteUI *ui, Integer id)
+{
+  if (!ui->ui_ext[kUIImages]) {
+    return;
+  }
+  MAXSIZE_TEMP_ARRAY(args, 1);
+  ADD_C(args, INTEGER_OBJ(id));
+  push_call(ui, "img_del", args);
+}
+
+Integer nvim__img_set(Object data_or_id, Dict(img_opts) *opts, Error *err)
+{
+  return ui_img_set(data_or_id, opts, err);
+}
+
+Object nvim__img_get(Integer id, Arena *arena)
+{
+  return ui_img_get(id, arena);
+}
+
+Boolean nvim__img_del(Integer id)
+{
+  return ui_img_del(id);
 }

@@ -15,6 +15,7 @@
 #include "nvim/api/private/defs.h"
 #include "nvim/api/private/helpers.h"
 #include "nvim/ascii_defs.h"
+#include "nvim/base64.h"
 #include "nvim/charset.h"
 #include "nvim/cursor_shape.h"
 #include "nvim/event/defs.h"
@@ -70,6 +71,23 @@
 typedef struct {
   int top, bot, left, right;
 } Rect;
+
+typedef struct {
+  Integer id;
+  String data;
+  Integer row;
+  Integer col;
+  Integer width;
+  Integer height;
+  Integer zindex;
+  bool has_row;
+  bool has_col;
+  bool has_width;
+  bool has_height;
+  bool has_zindex;
+  bool needs_retransmit;
+  bool needs_replace;
+} TUIImage;
 
 struct TUIData {
   Loop *loop;
@@ -147,6 +165,7 @@ struct TUIData {
   int url;  ///< Index of URL currently being printed, if any
   StringBuilder urlbuf;  ///< Re-usable buffer for writing OSC 8 control sequences
   Arena ti_arena;
+  kvec_t(TUIImage) images;
 };
 
 typedef enum {
@@ -177,6 +196,7 @@ void tui_start(TUIData **tui_p, int *width, int *height, char **term, bool *rgb)
 
   kv_init(tui->invalid_regions);
   kv_init(tui->urlbuf);
+  kv_init(tui->images);
   signal_watcher_init(tui->loop, &tui->winch_handle, tui);
   signal_watcher_start(&tui->winch_handle, sigwinch_cb, SIGWINCH);
 
@@ -756,6 +776,9 @@ void tui_stop(TUIData *tui, bool keep_altscreen)
     return;
   }
 
+  if (kv_size(tui->images) > 0) {
+    out(tui, S_LEN("\x1b_Ga=d,d=A,q=2\x1b\\"));
+  }
   tui->input.callbacks.primary_device_attr = tui_stop_cb;
   terminfo_disable(tui);
 
@@ -813,6 +836,10 @@ void tui_free_all_mem(TUIData *tui)
   });
   set_destroy(cstr_t, &urls);
 
+  for (size_t i = 0; i < kv_size(tui->images); i++) {
+    api_free_string(kv_A(tui->images, i).data);
+  }
+  kv_destroy(tui->images);
   kv_destroy(tui->attrs);
   kv_destroy(tui->urlbuf);
   xfree(tui);
@@ -1354,6 +1381,9 @@ void tui_grid_resize(TUIData *tui, Integer g, Integer width, Integer height)
 {
   UGrid *grid = &tui->grid;
   ugrid_resize(grid, (int)width, (int)height);
+  for (size_t i = 0; i < kv_size(tui->images); i++) {
+    kv_A(tui->images, i).needs_replace = true;
+  }
 
   // resize might not always be followed by a clear before flush
   // so clip the invalid region
@@ -1381,6 +1411,12 @@ void tui_grid_clear(TUIData *tui, Integer g)
   schar_cache_clear_if_full();
   kv_size(tui->invalid_regions) = 0;
   clear_region(tui, 0, tui->height, 0, tui->width, 0);
+  if (tui->can_clear_attr) {
+    for (size_t i = 0; i < kv_size(tui->images); i++) {
+      kv_A(tui->images, i).needs_retransmit = true;
+      kv_A(tui->images, i).needs_replace = true;
+    }
+  }
 }
 
 void tui_grid_cursor_goto(TUIData *tui, Integer grid, Integer row, Integer col)
@@ -1770,6 +1806,19 @@ void tui_flush(TUIData *tui)
     }
   }
 
+  for (size_t i = 0; i < kv_size(tui->images); i++) {
+    TUIImage *img = &kv_A(tui->images, i);
+    if (img->needs_retransmit) {
+      tui_img_transmit(tui, img);
+      tui_img_place(tui, img);
+      img->needs_retransmit = false;
+      img->needs_replace = false;
+    } else if (img->needs_replace) {
+      tui_img_place(tui, img);
+      img->needs_replace = false;
+    }
+  }
+
   cursor_goto(tui, tui->row, tui->col);
 
   flush_buf(tui, kFlushBufFinal);
@@ -1807,6 +1856,7 @@ void tui_suspend(TUIData *tui)
 // on a non-UNIX system, this is a no-op
 #ifdef UNIX
   ui_client_detach();
+  tui_img_reset(tui);
   tui->mouse_enabled_save = tui->mouse_enabled;
   tui->input.callbacks.primary_device_attr = tui_suspend_cb;
   terminfo_disable(tui);
@@ -2755,4 +2805,163 @@ static const char *tui_tk_ti_getstr(const char *name, const char *value, void *d
   }
 
   return value;
+}
+
+static void tui_img_parse_opts(TUIImage *img, Dict opts)
+{
+  img->has_row = false;
+  img->has_col = false;
+  img->has_width = false;
+  img->has_height = false;
+  img->has_zindex = false;
+
+  for (size_t i = 0; i < opts.size; i++) {
+    const char *key = opts.items[i].key.data;
+    Object value = opts.items[i].value;
+    if (value.type != kObjectTypeInteger) {
+      continue;
+    }
+    if (strequal(key, "row")) {
+      img->row = value.data.integer;
+      img->has_row = true;
+    } else if (strequal(key, "col")) {
+      img->col = value.data.integer;
+      img->has_col = true;
+    } else if (strequal(key, "width")) {
+      img->width = value.data.integer;
+      img->has_width = true;
+    } else if (strequal(key, "height")) {
+      img->height = value.data.integer;
+      img->has_height = true;
+    } else if (strequal(key, "zindex")) {
+      img->zindex = value.data.integer;
+      img->has_zindex = true;
+    }
+  }
+}
+
+static void tui_img_transmit(TUIData *tui, const TUIImage *img)
+{
+  if (img->data.size == 0) {
+    return;
+  }
+
+  char *b64 = base64_encode(img->data.data, img->data.size);
+  size_t len = strlen(b64);
+  const size_t chunk_size = 4096;
+  size_t pos = 0;
+
+  while (pos < len) {
+    size_t chunk_len = MIN(chunk_size, len - pos);
+    bool is_last = (pos + chunk_len) >= len;
+
+    if (pos == 0) {
+      out_printf(tui, 128, "\x1b_Gf=100,a=t,t=d,i=%" PRId64 ",q=2,m=%d;",
+                 img->id, is_last ? 0 : 1);
+    } else {
+      out_printf(tui, 32, "\x1b_Gm=%d;", is_last ? 0 : 1);
+    }
+    out(tui, b64 + pos, chunk_len);
+    out(tui, S_LEN("\x1b\\"));
+    pos += chunk_len;
+  }
+
+  xfree(b64);
+}
+
+static void tui_img_place(TUIData *tui, const TUIImage *img)
+{
+  Integer row = img->has_row ? img->row : 1;
+  Integer col = img->has_col ? img->col : 1;
+
+  out_printf(tui, 128, "\x1b7\x1b[?25l\x1b[%" PRId64 ";%" PRId64 "H"
+             "\x1b_Ga=p,i=%" PRId64 ",p=%" PRId64 ",C=1,q=2",
+             row, col, img->id, img->id);
+  if (img->has_width) {
+    out_printf(tui, 32, ",c=%" PRId64, img->width);
+  }
+  if (img->has_height) {
+    out_printf(tui, 32, ",r=%" PRId64, img->height);
+  }
+  if (img->has_zindex) {
+    out_printf(tui, 32, ",z=%" PRId64, img->zindex);
+  }
+  out(tui, S_LEN("\x1b\\\x1b8"));
+  if (!tui->busy) {
+    out(tui, S_LEN("\x1b[?25h"));
+  }
+}
+
+void tui_img_set(TUIData *tui, Integer id, String data, Dict opts)
+  FUNC_ATTR_NONNULL_ALL
+{
+  TUIImage *found = NULL;
+  for (size_t i = 0; i < kv_size(tui->images); i++) {
+    if (kv_A(tui->images, i).id == id) {
+      found = &kv_A(tui->images, i);
+      break;
+    }
+  }
+
+  if (found == NULL) {
+    if (data.size == 0) {
+      return;
+    }
+    TUIImage img = {
+      .id = id,
+      .data = copy_string(data, NULL),
+    };
+    tui_img_parse_opts(&img, opts);
+    kv_push(tui->images, img);
+    tui_img_transmit(tui, &kv_last(tui->images));
+    tui_img_place(tui, &kv_last(tui->images));
+    return;
+  }
+
+  bool has_data = data.size > 0;
+  if (has_data) {
+    api_free_string(found->data);
+    found->data = copy_string(data, NULL);
+  }
+  tui_img_parse_opts(found, opts);
+  found->needs_retransmit = false;
+  found->needs_replace = false;
+  if (has_data) {
+    tui_img_transmit(tui, found);
+  }
+  tui_img_place(tui, found);
+}
+
+void tui_img_del(TUIData *tui, Integer id)
+  FUNC_ATTR_NONNULL_ALL
+{
+  if (id <= 0) {
+    if (kv_size(tui->images) > 0) {
+      out(tui, S_LEN("\x1b_Ga=d,d=A,q=2\x1b\\"));
+      for (size_t i = 0; i < kv_size(tui->images); i++) {
+        api_free_string(kv_A(tui->images, i).data);
+      }
+      kv_size(tui->images) = 0;
+    }
+    return;
+  }
+
+  for (size_t i = 0; i < kv_size(tui->images); i++) {
+    if (kv_A(tui->images, i).id == id) {
+      out_printf(tui, 64, "\x1b_Ga=d,d=i,i=%" PRId64 ",q=2\x1b\\", id);
+      api_free_string(kv_A(tui->images, i).data);
+      size_t rem = kv_size(tui->images) - i - 1;
+      if (rem > 0) {
+        memmove(&kv_A(tui->images, i), &kv_A(tui->images, i + 1), rem * sizeof(TUIImage));
+      }
+      kv_size(tui->images)--;
+      return;
+    }
+  }
+}
+
+void tui_img_reset(TUIData *tui)
+  FUNC_ATTR_NONNULL_ALL
+{
+  tui_img_del(tui, -1);
 }

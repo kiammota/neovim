@@ -98,10 +98,11 @@ void ui_client_attach(int width, int height, char *term, bool rgb)
   MAXSIZE_TEMP_ARRAY(args, 3);
   ADD_C(args, INTEGER_OBJ(width));
   ADD_C(args, INTEGER_OBJ(height));
-  MAXSIZE_TEMP_DICT(opts, 9);
+  MAXSIZE_TEMP_DICT(opts, 10);
   PUT_C(opts, "rgb", BOOLEAN_OBJ(rgb));
   PUT_C(opts, "ext_linegrid", BOOLEAN_OBJ(true));
   PUT_C(opts, "ext_termcolors", BOOLEAN_OBJ(true));
+  PUT_C(opts, "ext_images", BOOLEAN_OBJ(true));
   if (term) {
     PUT_C(opts, "term_name", CSTR_AS_OBJ(term));
   }
@@ -347,6 +348,7 @@ static void channel_connect_event(void **argv)
   exit_msg[0] = NUL;  // Attached to the new server instead.
   ui_client_channel_id = chan;
   set_chan_addr(server_addr);
+  tui_img_reset(tui);
   ui_client_attach(tui_width, tui_height, tui_term, tui_rgb);
 
   ILOG("Connected to server %s on channel %" PRId64, server_addr, chan);
@@ -442,6 +444,7 @@ void ui_client_attach_to_restarted_server(bool error_restart)
   ui_client_channel_id = chan_id;
   ui_client_error_exit = -1;  // Attached to the new server instead.
   exit_msg[0] = NUL;
+  tui_img_reset(tui);
   ui_client_attach(tui_width, tui_height, tui_term, tui_rgb);
 
   ILOG("restarted server address=%s id=%" PRId64, first_arg, chan_id);

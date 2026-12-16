@@ -45,6 +45,10 @@ void chdir(String path)
   FUNC_API_SINCE(12);
 void ui_send(String content)
   FUNC_API_SINCE(14) FUNC_API_REMOTE_IMPL;
+void img_set(Integer id, String data, Dict opts)
+  FUNC_API_SINCE(14) FUNC_API_REMOTE_IMPL;
+void img_del(Integer id)
+  FUNC_API_SINCE(14) FUNC_API_REMOTE_IMPL;
 
 // First revision of the grid protocol, used by default
 void update_fg(Integer fg)
